@@ -277,3 +277,85 @@ def test_watchdog_with_no_limit_only_measures():
     watchdog, exit_code = run_watched(mb=50, hold=1, limit_bytes=None)
     assert not watchdog.exceeded and exit_code == 0
     assert watchdog.peak_bytes > 0
+
+
+# --- Linux cgroup limits (SLURM --mem, containers) -----------------------------
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def test_cgroup_v2_limit_and_usage_less_inactive_cache(tmp_path):
+    root = tmp_path / "cg"
+    job = root / "slurm" / "job_1"
+    write(job / "memory.max", str(32 * GIB))
+    write(job / "step_0" / "memory.max", "max")
+    write(job / "step_0" / "memory.current", str(10 * GIB))
+    write(job / "step_0" / "memory.stat", f"anon 1\ninactive_file {2 * GIB}\n")
+    write(tmp_path / "self", "0::/slurm/job_1/step_0\n")
+    limit, in_use = mf.cgroup_memory(str(root), str(tmp_path / "self"))
+    assert limit == 32 * GIB                 # set on the job, applies to the step under it
+    assert in_use == 8 * GIB
+
+
+def test_cgroup_v1_takes_the_tightest_ancestor(tmp_path):
+    root = tmp_path / "cg"
+    write(root / "memory" / "memory.limit_in_bytes", "9223372036854771712")   # unlimited
+    write(root / "memory" / "a" / "memory.limit_in_bytes", str(16 * GIB))
+    write(root / "memory" / "a" / "b" / "memory.limit_in_bytes", str(24 * GIB))
+    write(root / "memory" / "a" / "b" / "memory.usage_in_bytes", str(3 * GIB))
+    write(tmp_path / "self", "4:memory:/a/b\n3:cpu,cpuacct:/a/b\n")
+    assert mf.cgroup_memory(str(root), str(tmp_path / "self")) == (16 * GIB, 3 * GIB)
+
+
+def test_cgroup_v1_with_combined_controllers(tmp_path):
+    root = tmp_path / "cg"
+    write(root / "memory" / "j" / "memory.limit_in_bytes", str(4 * GIB))
+    write(tmp_path / "self", "5:memory,hugetlb:/j\n")
+    assert mf.cgroup_memory(str(root), str(tmp_path / "self"))[0] == 4 * GIB
+
+
+def test_container_seeing_the_hosts_path_falls_back_to_the_mount(tmp_path):
+    root = tmp_path / "cg"
+    write(root / "memory.max", str(8 * GIB))
+    write(root / "memory.current", str(1 * GIB))
+    write(tmp_path / "self", "0::/docker/abc123\n")      # not visible inside the container
+    assert mf.cgroup_memory(str(root), str(tmp_path / "self")) == (8 * GIB, 1 * GIB)
+
+
+def test_unlimited_cgroup_means_no_limit(tmp_path):
+    root = tmp_path / "cg"
+    write(root / "user.slice" / "memory.max", "max")
+    write(tmp_path / "self", "0::/user.slice\n")
+    assert mf.cgroup_memory(str(root), str(tmp_path / "self")) == (None, None)
+
+
+def test_no_cgroup_file_means_no_limit(tmp_path):
+    # Windows and macOS have no /proc/self/cgroup.
+    assert mf.cgroup_memory(str(tmp_path), str(tmp_path / "missing")) == (None, None)
+
+
+def test_system_memory_uses_the_cgroup_when_it_is_smaller(monkeypatch):
+    if mf.psutil is None:
+        pytest.skip("psutil not installed")
+    monkeypatch.setattr(mf, "cgroup_memory", lambda: (2 * GIB, int(0.5 * GIB)))
+    total, available = mf.system_memory()
+    assert total == 2 * GIB
+    assert available <= int(1.5 * GIB)
+
+
+def test_system_memory_ignores_a_cgroup_larger_than_the_machine(monkeypatch):
+    if mf.psutil is None:
+        pytest.skip("psutil not installed")
+    real_total = mf.psutil.virtual_memory().total
+    monkeypatch.setattr(mf, "cgroup_memory", lambda: (real_total * 10, 0))
+    assert mf.system_memory()[0] == real_total
+
+
+@pytest.mark.parametrize("code,os_name,expected", [
+    (-9, "posix", True), (137, "posix", True), (1, "posix", False),
+    (-15, "posix", False), (-9, "nt", False), (137, "nt", False),
+])
+def test_out_of_memory_kill_is_recognised_off_windows(code, os_name, expected):
+    assert mf.killed_by_os_for_memory(code, os_name) is expected

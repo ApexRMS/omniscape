@@ -128,6 +128,8 @@ Three settings decide how much memory a run may use and how many Julia threads f
   - *Automatic*: estimate it for each tile from its size, the radius, the solver and the outputs requested. If a tile uses more than predicted, the estimate is scaled up for the tiles after it.
 - **RAM per Thread (GB)**: the per-thread figure used when Memory per Thread is Fixed (default: 16 GB).
 
+On Linux, a memory limit set through a cgroup (a SLURM `--mem` request, or a Docker or Kubernetes container limit) is used in place of installed RAM wherever it is smaller, because the operating system stops processes that go over it. If Julia is nonetheless killed by the operating system rather than by the watchdog, the error says so.
+
 Omniscape.jl gives every thread its own full-size copy of the cumulative current map (and of the flow potential map, when flow potential or normalized current is requested), plus the memory to solve one moving window. Per-thread memory therefore grows with the size of the tile, and with the radius.
 
 While Julia runs, its real memory use is watched. If it goes over the tile's limit it is stopped before the machine starts swapping, and the tile is retried with half as many threads. A tile that goes over on a single thread fails with a message saying so. On Julia 1.9 or later, Julia's garbage collector is also told the limit (`--heap-size-hint`), so it frees memory more eagerly as it gets close. The Run Log records each tile's estimate, its thread count, and the peak memory it really used, which is a good guide for setting RAM per Thread.

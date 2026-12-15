@@ -39,6 +39,8 @@ from helperFunctions import (
 from memoryFunctions import (
     read_memory_settings,
     system_memory,
+    cgroup_memory,
+    killed_by_os_for_memory,
     memory_budget,
     estimate_omniscape_memory,
     fixed_memory_estimate,
@@ -287,6 +289,11 @@ ps.environment.update_run_log("=" * 70)
 ps.environment.update_run_log(f"Memory per thread: {memorySettings.mode}"
     + (f" ({memorySettings.ram_per_thread_gb:g} GB/thread)" if memorySettings.mode == "Fixed"
        else " (estimated per tile from raster size, radius, solver and outputs)"))
+cgroupLimitBytes, _ = cgroup_memory()
+if cgroupLimitBytes is not None:
+    ps.environment.update_run_log(
+        f"  This process is limited to {format_gb(cgroupLimitBytes)} by its Linux cgroup "
+        f"(e.g. a SLURM --mem request or a container limit); that is used in place of installed RAM.")
 for note in memoryBudget.notes:
     ps.environment.update_run_log(f"  {note}")
 ps.environment.update_run_log(
@@ -1147,7 +1154,17 @@ for tile_idx, tile_id in enumerate(tiles_to_process):
 
     if exit_code != 0:
         failure_message = f"Omniscape.jl failed with exit code {exit_code}."
-        if julia_112_or_newer:
+        if killed_by_os_for_memory(exit_code):
+            # SIGKILL that the watchdog did not send is almost always the
+            # kernel's out-of-memory killer, or a scheduler enforcing --mem.
+            failure_message += (
+                f" Julia was killed by the operating system (SIGKILL)"
+                + (f" at {format_gb(watchdog.peak_bytes)}" if watchdog.peak_bytes else "")
+                + f", most likely for running out of memory "
+                f"before reaching this job's limit of {format_gb(memoryBudget.job_limit_bytes)}. "
+                f"Set 'Maximum Memory (GB)' in Tiling Options below what this machine or job "
+                f"allocation really has.")
+        elif julia_112_or_newer:
             # The -t N,0 workaround should prevent the known Julia 1.12+
             # parallelism bug, but if the failure persists, tell the user what
             # is going on rather than leaving only a Julia stack trace.

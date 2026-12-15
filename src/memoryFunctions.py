@@ -8,6 +8,7 @@
 # anywhere. psutil is optional: without it the limits fall back to what the
 # user set, and the watchdog is a no-op that says so.
 
+import os
 import re
 import threading
 from collections import namedtuple
@@ -207,12 +208,117 @@ def updated_calibration(current, observed_peak_bytes, predicted_bytes):
 # BUDGETING
 # ============================================================================
 
+# Linux enforces memory limits for SLURM jobs (--mem), Docker, Kubernetes and
+# systemd services through cgroups, and psutil does not see them: it reports
+# the whole machine. A limit above the cgroup's would let the kernel's
+# out-of-memory killer stop Julia before the watchdog ever does, so the cgroup
+# is read directly. Values at or above this are how cgroups say "no limit".
+CGROUP_ROOT = "/sys/fs/cgroup"
+PROC_SELF_CGROUP = "/proc/self/cgroup"
+_CGROUP_UNLIMITED = 2 ** 60
+
+
+def _read_int(path):
+    try:
+        with open(path) as f:
+            text = f.read().strip()
+    except OSError:
+        return None
+    if text == "max":
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        return None
+    return None if value >= _CGROUP_UNLIMITED else value
+
+
+def _read_stat(path, key):
+    try:
+        with open(path) as f:
+            for line in f:
+                name, _, value = line.partition(" ")
+                if name == key:
+                    return int(value)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _cgroup_ancestors(root, relative):
+    """The cgroup directory and every directory above it, up to the mount point.
+
+    A limit can be set on any ancestor - SLURM sets it on the job and runs the
+    work in a step below it - and the tightest one is what applies. Inside a
+    container the path in /proc/self/cgroup may be the host's, which does not
+    exist under the container's mount; the mount point itself still does.
+    """
+    parts = [p for p in relative.strip("/").split("/") if p]
+    paths = ["/".join([root] + parts[:i]) for i in range(len(parts), -1, -1)]
+    return [p for p in paths if p == root or os.path.isdir(p)]
+
+
+def cgroup_memory(root=CGROUP_ROOT, proc_self_cgroup=PROC_SELF_CGROUP):
+    """Return (limit, in_use) bytes for the cgroup this process runs in.
+
+    Either is None when there is no cgroup limit or it cannot be read (always,
+    on Windows and macOS). in_use leaves out inactive file cache, which the
+    kernel reclaims before it kills anything, the same way Docker and
+    Kubernetes count it.
+    """
+    try:
+        with open(proc_self_cgroup) as f:
+            lines = [line.strip().split(":", 2) for line in f if line.strip()]
+    except OSError:
+        return None, None
+
+    v2 = next((path for hid, controllers, path in lines if hid == "0" and controllers == ""), None)
+    v1 = next((path for hid, controllers, path in lines if "memory" in controllers.split(",")), None)
+
+    if v1 is not None:
+        base = root + "/memory"
+        dirs = _cgroup_ancestors(base, v1)
+        limit_file, usage_file, stat_file, inactive = (
+            "memory.limit_in_bytes", "memory.usage_in_bytes", "memory.stat", "total_inactive_file")
+    elif v2 is not None:
+        dirs = _cgroup_ancestors(root, v2)
+        limit_file, usage_file, stat_file, inactive = (
+            "memory.max", "memory.current", "memory.stat", "inactive_file")
+    else:
+        return None, None
+
+    limits = [v for v in (_read_int(d + "/" + limit_file) for d in dirs) if v is not None]
+    if not limits:
+        return None, None
+    limit = min(limits)
+
+    in_use = None
+    for d in dirs:                                   # the innermost cgroup that reports usage
+        usage = _read_int(d + "/" + usage_file)
+        if usage is not None:
+            in_use = max(0, usage - _read_stat(d + "/" + stat_file, inactive))
+            break
+    return limit, in_use
+
+
 def system_memory():
-    """Return (total, available) RAM in bytes, or (None, None) without psutil."""
+    """Return (total, available) RAM in bytes, or (None, None) without psutil.
+
+    Where a cgroup limits this process (SLURM, containers), its limit stands in
+    for installed RAM and what is left of it for free RAM, whenever those are
+    smaller than what the machine reports.
+    """
     if psutil is None:
         return None, None
     memory = psutil.virtual_memory()
-    return memory.total, memory.available
+    total, available = memory.total, memory.available
+    limit, in_use = cgroup_memory()
+    if limit is not None:
+        total = min(total, limit)
+        if in_use is not None:
+            available = min(available, max(0, limit - in_use))
+        available = min(available, total)
+    return total, available
 
 
 def memory_budget(max_memory_gb, total_bytes, available_bytes, concurrent_jobs=1):
@@ -423,6 +529,15 @@ class MemoryWatchdog:
 # ============================================================================
 # REPORTING
 # ============================================================================
+
+def killed_by_os_for_memory(exit_code, os_name=os.name):
+    """Whether an exit code looks like the Linux/macOS out-of-memory killer's SIGKILL.
+
+    Popen reports death by a signal as the negative signal number; a shell or
+    wrapper script in between reports it as 128 + the signal number.
+    """
+    return os_name != "nt" and exit_code in (-9, 137)
+
 
 def format_gb(n_bytes):
     """Bytes as a short GB figure for the run log."""
