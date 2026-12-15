@@ -118,13 +118,19 @@ Controls tile overlap to prevent edge effects:
 - **>1.0**: More overlap, safer but more redundant computation
 - **<1.0**: Less overlap, faster but may have edge artifacts (not recommended)
 
-### RAM Per Thread (TilingOptions datasheet)
+### Memory (TilingOptions datasheet)
 
-Estimated memory usage per Julia thread (default: 16 GB):
+Three settings decide how much memory a run may use and how many Julia threads fit in it:
 
-- Used to calculate safe thread counts based on available RAM
-- Adjust based on actual memory usage observations
-- Conservative estimate prevents out-of-memory errors
+- **Maximum Memory (GB)**: the most memory the whole run may use, shared between every tile running at the same time. Leave it empty to use 85% of installed RAM. It is never allowed above 85% of installed RAM, and each tile is also held to 85% of the RAM that is free when it starts, so other programs are counted.
+- **Memory per Thread**: how the memory each Julia thread needs is worked out.
+  - *Fixed* (default): use **RAM per Thread (GB)**. This is how Scenarios created before version 2.10 behave.
+  - *Automatic*: estimate it for each tile from its size, the radius, the solver and the outputs requested. If a tile uses more than predicted, the estimate is scaled up for the tiles after it.
+- **RAM per Thread (GB)**: the per-thread figure used when Memory per Thread is Fixed (default: 16 GB).
+
+Omniscape.jl gives every thread its own full-size copy of the cumulative current map (and of the flow potential map, when flow potential or normalized current is requested), plus the memory to solve one moving window. Per-thread memory therefore grows with the size of the tile, and with the radius.
+
+While Julia runs, its real memory use is watched. If it goes over the tile's limit it is stopped before the machine starts swapping, and the tile is retried with half as many threads. A tile that goes over on a single thread fails with a message saying so. On Julia 1.9 or later, Julia's garbage collector is also told the limit (`--heap-size-hint`), so it frees memory more eagerly as it gets close. The Run Log records each tile's estimate, its thread count, and the peak memory it really used, which is a good guide for setting RAM per Thread.
 
 ## Output Files
 
@@ -156,11 +162,11 @@ Actual speedup depends on:
 
 ### Memory Requirements
 
-Each tile uses: `julia_workers_per_tile × RAM_per_thread`
+Each tile's limit: `Maximum Memory ÷ simultaneous_tiles`
 
-Peak memory: `simultaneous_tiles × RAM_per_tile`
+Each tile uses: `shared + julia_threads × memory_per_thread` (shared is 0 in Fixed mode)
 
-The transformer estimates memory usage and warns if it may exceed available RAM.
+Julia threads per tile are reduced until the tile fits in its limit. This transformer reports the estimate for the largest tile and warns if even one thread may not fit; the Omniscape transformer applies the limit for real, per tile.
 
 ### Radius-to-Raster Ratio
 
@@ -189,11 +195,12 @@ The tile manifest path (`Scenario-{ID}/OmniscapeTiles/tile_manifest.json`) is th
 - Raster doesn't meet minimum size requirements for tiling
 - Use single-process mode (skip PrepMultiprocessing)
 
-**"Estimated memory usage exceeds available RAM"**
+**"Estimated memory per tile exceeds the per tile limit"** or **"MEMORY LIMIT REACHED"**
 
-- Reduce MaximumJobs (fewer simultaneous tiles)
-- Use Conservative intensity
-- Reduce RamPerThreadGB if estimate is too high
+- Use a higher Parallelization Intensity (more, smaller tiles)
+- Reduce MaximumJobs (fewer simultaneous tiles share the memory)
+- Raise Maximum Memory (GB) if the machine has room
+- In Fixed mode, reduce RAM per Thread (GB) if 16 GB is too conservative, or switch Memory per Thread to Automatic
 
 **Single-core usage despite tiling**
 

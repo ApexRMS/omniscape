@@ -199,7 +199,7 @@ The *1 - Omniscape* pipeline stage replicates the exact structure and order of p
   d. The remaining datasheets under the <b>Optional</b> node are also left at their defaults in this example:
   <br>
   <div class=indentation>
-    i. <i>Tiling Options</i> – controls how the landscape is split into tiles when the <i>0 - Prepare Spatial Tiling</i> stage is used: <i>Parallelization Intensity</i> (<i>Auto</i>, <i>Conservative</i>, <i>Balanced</i>, or <i>Aggressive</i>), <i>Buffer Multiplier</i> (tile overlap as a multiple of the radius), and <i>RAM per Thread (GB)</i>. For more information, see the <A href="https://apexrms.github.io/omniscape/prepMultiprocessingTransformer">spatial tiling documentation</A>.
+    i. <i>Tiling Options</i> – controls how the landscape is split into tiles when the <i>0 - Prepare Spatial Tiling</i> stage is used: <i>Parallelization Intensity</i> (<i>Auto</i>, <i>Conservative</i>, <i>Balanced</i>, or <i>Aggressive</i>), <i>Buffer Multiplier</i> (tile overlap as a multiple of the radius), and the memory settings <i>Maximum Memory (GB)</i>, <i>Memory per Thread</i> (<i>Fixed</i> or <i>Automatic</i>) and <i>RAM per Thread (GB)</i>. For more information, see the <A href="https://apexrms.github.io/omniscape/prepMultiprocessingTransformer">spatial tiling documentation</A>.
     <br><br>
     ii. <i>Output Options</i>
     <div class=indentation>
@@ -420,7 +420,7 @@ Next, you will enable multiprocessing for the scenario. For this example, the ru
 </div>
 
 <div class=indentation>
-When the scenario is not split into tiles, <i>Maximum number of jobs</i> sets the number of Julia threads used by Omniscape.jl (up to a maximum of 8). The number of threads is further reduced if it would exceed the total system RAM, estimated using <i>RAM per Thread (GB)</i> in the <i>Tiling Options</i> datasheet (16 GB by default). The <b>Run Log</b> records the number of threads used and whether it was reduced.
+When the scenario is not split into tiles, <i>Maximum number of jobs</i> sets the number of Julia threads used by Omniscape.jl (up to a maximum of 8). The number of threads is further reduced so that the run stays within <i>Maximum Memory (GB)</i> in the <i>Tiling Options</i> datasheet (85% of installed RAM when left empty). The memory each thread needs is either taken from <i>RAM per Thread (GB)</i> (16 GB by default), or, with <i>Memory per Thread</i> set to <i>Automatic</i>, estimated from the raster size, radius, solver and outputs requested. If Julia goes over the limit while it runs, it is stopped and retried with fewer threads. The <b>Run Log</b> records the number of threads used, whether it was reduced, and the peak memory measured.
 <br><br>
 For large landscapes, you can instead add the <i>0 - Prepare Spatial Tiling</i> stage to the <b>Pipeline</b>, before <i>1 - Omniscape</i>. The landscape is then split into tiles which are run as separate jobs in parallel, and merged back together once complete. The number and size of tiles are controlled by the <i>Tiling Options</i> datasheet under the <b>Optional</b> node. Spatial tiling is generally only beneficial for rasters larger than around 3000×3000 pixels, so it is not used in this example. For more information, see the <A href="https://apexrms.github.io/omniscape/prepMultiprocessingTransformer">spatial tiling documentation</A>.
 </div>

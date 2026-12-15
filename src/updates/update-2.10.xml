@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<update comment="Update to omniscape 2.10 that adds a memory limit and an automatic per-thread memory estimate to the Tiling Options">
+
+    <!-- Maximum Memory (GB) caps what a run may use, and Memory per Thread
+         chooses between the existing fixed RAM per Thread figure and an
+         estimate worked out per tile. Both are optional. Left null, a
+         Scenario keeps the behaviour it had before: Fixed at RAM per Thread,
+         with the limit taken from the machine. -->
+    <action code="Exec" condition="TableExists" criteria="omniscape_TilingOptions">
+        <item>ALTER TABLE omniscape_TilingOptions ADD COLUMN MaxMemoryGB DOUBLE</item>
+        <item>ALTER TABLE omniscape_TilingOptions ADD COLUMN MemoryPerThreadMode INTEGER</item>
+    </action>
+
+</update>

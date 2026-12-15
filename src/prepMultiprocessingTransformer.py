@@ -12,7 +12,17 @@ import math
 import json
 import shutil
 from datetime import datetime
-from helperFunctions import safe_progress_bar, safe_update_run_log
+from helperFunctions import safe_progress_bar, safe_update_run_log, resolve_boolean_option
+from memoryFunctions import (
+    read_memory_settings,
+    system_memory,
+    memory_budget,
+    estimate_omniscape_memory,
+    fixed_memory_estimate,
+    plan_threads,
+    format_gb,
+    describe_estimate
+)
 
 safe_progress_bar(message="Initializing PrepMultiprocessing", report_type="message")
 
@@ -264,6 +274,8 @@ requiredData = myScenario.datasheets(name="omniscape_Required", show_full_paths=
 tilingOptions = myScenario.datasheets(name="omniscape_TilingOptions")
 generalOptions = myScenario.datasheets(name="omniscape_GeneralOptions")
 multiprocessing = myScenario.datasheets(name="core_Multiprocessing")
+conditionalOptions = myScenario.datasheets(name="omniscape_ConditionalOptions")
+futureConditions = myScenario.datasheets(name="omniscape_FutureConditions")
 
 # Validation: Check if resistance file exists (template raster)
 if requiredData.empty or requiredData.resistanceFile.empty or pd.isna(requiredData.resistanceFile.item()):
@@ -340,12 +352,17 @@ safe_update_run_log(
     f"Buffer configuration: {buffer_pixels} pixels ({buffer_multiplier:.1f}× radius of {radius})"
 )
 
-# Get RAM per thread estimate (for memory calculations)
-ram_per_thread_gb = 16  # default
-if not tilingOptions.empty and 'RamPerThreadGB' in tilingOptions.columns:
-    if not pd.isna(tilingOptions.RamPerThreadGB.item()):
-        ram_per_thread_gb = int(tilingOptions.RamPerThreadGB.item())
-safe_update_run_log(f"RAM per thread estimate: {ram_per_thread_gb} GB")
+# Memory settings (for the estimate in the summary; the Omniscape transformer
+# applies them for real, per tile, when it runs)
+try:
+    memorySettings = read_memory_settings(tilingOptions)
+except ValueError as settingsError:
+    sys.exit(str(settingsError))
+safe_update_run_log(
+    f"Memory per thread: {memorySettings.mode}"
+    + (f" ({memorySettings.ram_per_thread_gb:g} GB/thread)" if memorySettings.mode == "Fixed" else "")
+    + (f"; Maximum Memory: {memorySettings.max_memory_gb:g} GB" if memorySettings.max_memory_gb is not None
+       else "; Maximum Memory: not set"))
 
 # Validate buffer vs radius
 if buffer_multiplier < 1.0:
@@ -800,19 +817,7 @@ actual_speedup = min(tile_count, ideal_speedup) * overhead_factor
 safe_update_run_log(f"  Estimated speedup:     {actual_speedup:.1f}× vs single-core")
 safe_update_run_log(" ")
 
-# Memory estimates with Julia threading consideration
-try:
-    import psutil
-    ramGB = psutil.virtual_memory().total / (1024**3)
-    available_ram_mb = ramGB * 1024
-    ram_available = True
-except ImportError:
-    safe_update_run_log("WARNING: psutil not available, cannot check system RAM")
-    ramGB = 0
-    available_ram_mb = 0
-    ram_available = False
-
-# Estimate RAM per tile based on hierarchical parallelization strategy
+# Estimate Julia threads per tile based on hierarchical parallelization strategy
 # Matches omniscapeTransformer.py logic:
 # - Multiprocessing mode: Each tile gets 1-2 Julia threads (prioritizes job-level parallelism)
 # - Loop mode: Each tile gets up to 8 Julia threads (tiles run sequentially)
@@ -821,33 +826,79 @@ estimated_julia_workers_per_tile = max(1, min(available_cores // max_concurrent_
 
 safe_update_run_log("Parallelization Strategy:")
 safe_update_run_log(f"  Concurrent tiles:      Up to {max_concurrent_jobs} (limited by MaximumJobs={available_cores})")
-safe_update_run_log(f"  Julia threads/tile:    {estimated_julia_workers_per_tile} (hierarchical: prioritize tile parallelism)")
+safe_update_run_log(f"  Julia threads/tile:    {estimated_julia_workers_per_tile} requested (hierarchical: prioritize tile parallelism)")
 safe_update_run_log(f"  Total thread usage:    {max_concurrent_jobs * estimated_julia_workers_per_tile} threads")
 
-# RAM estimate: threads × RAM per thread
-estimated_ram_per_tile_mb = estimated_julia_workers_per_tile * ram_per_thread_gb * 1024
+# Memory: the same budget and estimate the Omniscape transformer will apply,
+# for the largest tile (an interior one, buffered on every side). The run
+# checks again per tile against what is free at that moment, so this is a
+# forecast, not a guarantee.
 
-# Peak RAM depends on how many tiles run simultaneously
-estimated_peak_ram_mb = estimated_ram_per_tile_mb * max_concurrent_jobs
+def _general_option(column, default):
+    if generalOptions.empty or column not in generalOptions.columns:
+        return default
+    value = generalOptions[column].item()
+    return default if pd.isna(value) else value
+
+memoryRows = min(tile_height + 2 * buffer_pixels, height)
+memoryCols = min(tile_width + 2 * buffer_pixels, width)
+
+if memorySettings.mode == "Automatic":
+    calcNormalized = resolve_boolean_option(_general_option("calcNormalizedCurrent", None), False)
+    conditionLayers = 0
+    if (not conditionalOptions.empty and "conditional" in conditionalOptions.columns
+            and resolve_boolean_option(conditionalOptions.conditional.item(), False)):
+        nConditions = conditionalOptions.nConditions.item() if "nConditions" in conditionalOptions.columns else 1
+        conditionLayers = 1 if pd.isna(nConditions) else int(float(nConditions))
+        if (not futureConditions.empty and "compareToFuture" in futureConditions.columns
+                and not pd.isna(futureConditions.compareToFuture.item())
+                and str(futureConditions.compareToFuture.item()).strip().lower() != "none"):
+            conditionLayers *= 2
+    memoryEstimate = estimate_omniscape_memory(
+        memoryRows, memoryCols, radius,
+        buffer=int(_general_option("buffer", 0)),
+        solver=_general_option("solver", "cg+amg"),
+        flow_potential=resolve_boolean_option(_general_option("calcFlowPotential", None), False),
+        normalized_current=calcNormalized,
+        n_condition_layers=conditionLayers,
+        four_neighbors_only=resolve_boolean_option(_general_option("connectFourNeighborsOnly", None), False))
+else:
+    memoryEstimate = fixed_memory_estimate(memorySettings.ram_per_thread_gb)
+
+totalRamBytes, availableRamBytes = system_memory()
+memoryBudget = memory_budget(
+    memorySettings.max_memory_gb, totalRamBytes, availableRamBytes, max_concurrent_jobs)
+threadPlan = plan_threads(estimated_julia_workers_per_tile, memoryEstimate, memoryBudget.job_limit_bytes)
 
 safe_update_run_log(" ")
 safe_update_run_log("Memory Estimates:")
-if ram_available:
-    safe_update_run_log(f"  Available RAM:         {ramGB:.1f} GB ({available_ram_mb:.0f} MB)")
-safe_update_run_log(f"  Per tile (estimated):  ~{estimated_ram_per_tile_mb:.0f} MB ({estimated_julia_workers_per_tile} threads × {ram_per_thread_gb} GB/thread)")
-safe_update_run_log(f"  Peak (estimated):      ~{estimated_peak_ram_mb:.0f} MB ({max_concurrent_jobs} tiles simultaneously)")
+if totalRamBytes is not None:
+    safe_update_run_log(f"  Installed RAM:         {format_gb(totalRamBytes)} ({format_gb(availableRamBytes)} free now)")
+for note in memoryBudget.notes:
+    safe_update_run_log(f"  {note}")
+safe_update_run_log(f"  Run limit:             {format_gb(memoryBudget.run_limit_bytes)}")
+safe_update_run_log(f"  Per tile limit:        {format_gb(memoryBudget.job_limit_bytes)}")
+safe_update_run_log(f"  Largest tile:          {memoryCols} x {memoryRows} cells including buffer")
+safe_update_run_log(f"  Estimate:              {describe_estimate(memoryEstimate, memorySettings.mode)}")
+safe_update_run_log(f"  Per tile (estimated):  {format_gb(threadPlan.estimated_bytes)} with {threadPlan.threads} thread(s)")
+safe_update_run_log(f"  Peak (estimated):      {format_gb(threadPlan.estimated_bytes * max_concurrent_jobs)} ({max_concurrent_jobs} tiles simultaneously)")
 
-# Warning if estimated usage exceeds available RAM
-if ram_available and estimated_peak_ram_mb > available_ram_mb:
+if threadPlan.limited_by_memory:
+    safe_update_run_log(
+        f"  Julia threads per tile will be reduced from {estimated_julia_workers_per_tile} "
+        f"to {threadPlan.threads} to stay within the limit.")
+
+if not threadPlan.fits:
     safe_update_run_log(" ")
-    safe_update_run_log("WARNING: Estimated memory usage exceeds available RAM!")
-    safe_update_run_log(f"  Estimated peak: {estimated_peak_ram_mb:.0f} MB")
-    safe_update_run_log(f"  Available RAM:  {available_ram_mb:.0f} MB")
-    safe_update_run_log(f"  Recommendations:")
-    recommended_cores = max(1, int(available_ram_mb / estimated_ram_per_tile_mb))
-    safe_update_run_log(f"    - Reduce MaximumJobs to {recommended_cores} or lower")
-    safe_update_run_log(f"    - Reduce RamPerThreadGB if estimate is too conservative")
-    safe_update_run_log(f"    - Current estimate assumes {estimated_julia_workers_per_tile} Julia threads per tile")
+    safe_update_run_log("WARNING: Estimated memory per tile exceeds the per tile limit, even on one thread!")
+    safe_update_run_log(f"  Estimated per tile: {format_gb(threadPlan.estimated_bytes)}")
+    safe_update_run_log(f"  Per tile limit:     {format_gb(memoryBudget.job_limit_bytes)}")
+    safe_update_run_log(f"  Tiles that really go over the limit are stopped. Recommendations:")
+    safe_update_run_log(f"    - Use a higher Parallelization Intensity (more, smaller tiles)")
+    safe_update_run_log(f"    - Reduce MaximumJobs so fewer tiles share the memory")
+    safe_update_run_log(f"    - Raise Maximum Memory (GB) if this machine has room")
+    if memorySettings.mode == "Fixed":
+        safe_update_run_log(f"    - Switch Memory per Thread to Automatic, or reduce RAM per Thread (GB), if {memorySettings.ram_per_thread_gb:g} GB is too conservative for these rasters")
 
 safe_update_run_log("=" * 70)
 safe_update_run_log(" ")

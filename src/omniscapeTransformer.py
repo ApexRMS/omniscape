@@ -33,7 +33,23 @@ from helperFunctions import (
     min_effective_multiplier,
     max_resistance_multiplier,
     resolve_list_option,
+    resolve_boolean_option,
     RESCALING_NAMES
+)
+from memoryFunctions import (
+    read_memory_settings,
+    system_memory,
+    memory_budget,
+    estimate_omniscape_memory,
+    fixed_memory_estimate,
+    plan_threads,
+    updated_calibration,
+    parallel_config_lines,
+    rewrite_parallel_config,
+    build_julia_command,
+    MemoryWatchdog,
+    format_gb,
+    describe_estimate
 )
 
 # Global variable to track Julia process for cleanup
@@ -173,6 +189,7 @@ else:
 
 julia_workers_per_tile = 1  # Default: no Julia parallelization
 parallel_batch_size = 1     # Default: conservative batch size
+concurrent_jobs = 1         # Jobs sharing this machine's memory at the same time
 
 if multiprocessing.EnableMultiprocessing.item() == "Yes":
     total_workers = int(multiprocessing.MaximumJobs.item())
@@ -195,6 +212,7 @@ if multiprocessing.EnableMultiprocessing.item() == "Yes":
             # Prioritize job-level (tile) parallelism over Julia threading
             # Each job uses 1-2 Julia threads to avoid over-subscription
             max_concurrent_jobs = min(num_tiles, total_workers)
+            concurrent_jobs = max_concurrent_jobs
             julia_workers_per_tile = max(1, min(total_workers // max_concurrent_jobs, 2))
 
             ps.environment.update_run_log(
@@ -243,51 +261,47 @@ ps.environment.update_run_log(
 )
 
 # ============================================================================
-# APPLY RAM-BASED CAP
+# MEMORY BUDGET
 # ============================================================================
 
-# Get RAM per thread estimate from tiling options
-ram_per_thread_gb = 16  # default
-if not tilingOptions.empty and 'RamPerThreadGB' in tilingOptions.columns:
-    if not pd.isna(tilingOptions.RamPerThreadGB.item()):
-        ram_per_thread_gb = int(tilingOptions.RamPerThreadGB.item())
+# How many threads Julia actually gets is settled per tile, inside the tile
+# loop, once that tile's raster size is known. What is settled here is how much
+# memory this job may use at all: the user's Maximum Memory (or a safe share of
+# installed RAM), split between the jobs running at the same time, and never
+# more than a safe share of what is free right now. julia_workers_per_tile
+# from here on is the number of threads asked for, not the number granted.
 
-# Check available RAM and apply constraint
 try:
-    import psutil
-    ramGB = psutil.virtual_memory().total / (1024**3)
+    memorySettings = read_memory_settings(tilingOptions)
+except ValueError as settingsError:
+    sys.exit(str(settingsError))
 
-    # Calculate maximum threads based on available RAM
-    max_threads_by_ram = max(1, int(ramGB / ram_per_thread_gb))
+totalRamBytes, availableRamBytes = system_memory()
+memoryBudget = memory_budget(
+    memorySettings.max_memory_gb, totalRamBytes, availableRamBytes, concurrent_jobs)
 
-    # Apply RAM constraint if necessary
-    if julia_workers_per_tile > max_threads_by_ram:
-        original_workers = julia_workers_per_tile
-        julia_workers_per_tile = max_threads_by_ram
-        ps.environment.update_run_log(" ")
-        ps.environment.update_run_log("=" * 70)
-        ps.environment.update_run_log("MEMORY CONSTRAINT APPLIED")
-        ps.environment.update_run_log("=" * 70)
-        ps.environment.update_run_log(
-            f"Reducing Julia threads from {original_workers} to {julia_workers_per_tile} "
-            f"based on available RAM ({ramGB:.1f} GB)"
-        )
-        ps.environment.update_run_log(
-            f"Estimated RAM usage: {julia_workers_per_tile * ram_per_thread_gb:.1f} GB "
-            f"({ram_per_thread_gb} GB/thread × {julia_workers_per_tile} threads)"
-        )
-        ps.environment.update_run_log(
-            f"To use more threads, increase system RAM or reduce RamPerThreadGB setting"
-        )
-        ps.environment.update_run_log("=" * 70)
-        ps.environment.update_run_log(" ")
-    else:
-        ps.environment.update_run_log(
-            f"RAM check: {julia_workers_per_tile} threads × {ram_per_thread_gb} GB/thread "
-            f"= {julia_workers_per_tile * ram_per_thread_gb:.1f} GB (within {ramGB:.1f} GB available)"
-        )
-except ImportError:
-    ps.environment.update_run_log("WARNING: psutil not available, skipping RAM-based thread cap")
+ps.environment.update_run_log(" ")
+ps.environment.update_run_log("=" * 70)
+ps.environment.update_run_log("MEMORY BUDGET")
+ps.environment.update_run_log("=" * 70)
+ps.environment.update_run_log(f"Memory per thread: {memorySettings.mode}"
+    + (f" ({memorySettings.ram_per_thread_gb:g} GB/thread)" if memorySettings.mode == "Fixed"
+       else " (estimated per tile from raster size, radius, solver and outputs)"))
+for note in memoryBudget.notes:
+    ps.environment.update_run_log(f"  {note}")
+ps.environment.update_run_log(
+    f"Run limit: {format_gb(memoryBudget.run_limit_bytes)}; "
+    f"this job's limit: {format_gb(memoryBudget.job_limit_bytes)}")
+if memoryBudget.job_limit_bytes is not None:
+    ps.environment.update_run_log(
+        "Julia is stopped if it goes over this job's limit, and the tile is retried "
+        "with half as many threads.")
+ps.environment.update_run_log("=" * 70)
+ps.environment.update_run_log(" ")
+
+# Scales the Automatic estimate up after a tile measures more than predicted,
+# so later tiles in the same job plan with the correction.
+memoryCalibration = 1.0
 
 # Store original resistance path for output datasheet
 original_resistance_path = requiredDataValidation.resistanceFile.item()
@@ -540,6 +554,23 @@ resistanceModifiers = resistanceModifiers.replace({'Yes': 'true', 'No': 'false'}
 resistanceModifierOptions = resistanceModifierOptions.replace({'Yes': 'true', 'No': 'false'})
 
 isConductance = generalOptions.resistanceIsConductance.item() == "true"
+
+# What the Automatic memory estimate needs to know about the run -------------
+
+memoryFlowPotential = resolve_boolean_option(generalOptions.calcFlowPotential.item(), False)
+memoryNormalizedCurrent = resolve_boolean_option(generalOptions.calcNormalizedCurrent.item(), False)
+memoryFourNeighbors = resolve_boolean_option(generalOptions.connectFourNeighborsOnly.item(), False)
+memorySolver = str(generalOptions.solver.item())
+memoryOmniscapeBuffer = int(generalOptions.buffer.item()) if not pd.isna(generalOptions.buffer.item()) else 0
+
+# Condition layers are each a full-size raster. Comparing to the future adds a
+# future layer per condition; counting every condition for it overestimates
+# slightly when only one is compared, which is the safe direction.
+memoryConditionLayers = 0
+if resolve_boolean_option(conditionalOptions.conditional.item(), False):
+    memoryConditionLayers = int(float(conditionalOptions.nConditions.item()))
+    if str(futureConditions.compareToFuture.item()).strip().lower() != "none":
+        memoryConditionLayers *= 2
 
 
 # Keep "multiply resistance" meaning that under conductance ------------------
@@ -881,6 +912,54 @@ for tile_idx, tile_id in enumerate(tiles_to_process):
                 "Omniscape cannot solve a surface with non-positive resistance.")
 
     # ========================================================================
+    # PLAN THIS TILE'S THREADS AGAINST THE MEMORY BUDGET
+    # ========================================================================
+
+    # Done per tile because the Automatic estimate depends on the size of the
+    # raster Julia is about to read, and tiles differ in size (edge tiles are
+    # smaller, buffered ones larger).
+
+    with rasterio.open(resistance_file_path) as memorySurface:
+        memoryRows, memoryCols = memorySurface.height, memorySurface.width
+
+    if memorySettings.mode == "Automatic":
+        memoryEstimate = estimate_omniscape_memory(
+            memoryRows, memoryCols, requiredData.radius.item(),
+            buffer=memoryOmniscapeBuffer,
+            solver=memorySolver,
+            flow_potential=memoryFlowPotential,
+            normalized_current=memoryNormalizedCurrent,
+            n_condition_layers=memoryConditionLayers,
+            four_neighbors_only=memoryFourNeighbors,
+            calibration=memoryCalibration)
+    else:
+        memoryEstimate = fixed_memory_estimate(memorySettings.ram_per_thread_gb)
+
+    threadPlan = plan_threads(julia_workers_per_tile, memoryEstimate, memoryBudget.job_limit_bytes)
+    tile_threads = threadPlan.threads
+    tile_label = f"[TILE {tile_id}] " if is_tiling else ""
+
+    ps.environment.update_run_log(
+        f"{tile_label}Memory estimate for {memoryCols} x {memoryRows} cells: "
+        + describe_estimate(memoryEstimate, memorySettings.mode)
+        + (f", calibrated x{memoryCalibration:.2f} from earlier tiles" if memoryCalibration > 1.0 else ""))
+    if threadPlan.limited_by_memory:
+        ps.environment.update_run_log(
+            f"{tile_label}MEMORY CONSTRAINT APPLIED: {julia_workers_per_tile} threads requested, "
+            f"{tile_threads} fit in {format_gb(memoryBudget.job_limit_bytes)} "
+            f"(estimated {format_gb(threadPlan.estimated_bytes)})")
+    else:
+        ps.environment.update_run_log(
+            f"{tile_label}{tile_threads} thread(s), estimated {format_gb(threadPlan.estimated_bytes)} "
+            f"of {format_gb(memoryBudget.job_limit_bytes)}")
+    if not threadPlan.fits:
+        ps.environment.update_run_log(
+            f"{tile_label}WARNING: even one thread is estimated to need "
+            f"{format_gb(threadPlan.estimated_bytes)}, more than this job's limit. The run will be "
+            f"attempted and stopped if it really goes over. Smaller tiles (a higher "
+            f"Parallelization Intensity), a larger Maximum Memory, or fewer jobs at once would help.")
+
+    # ========================================================================
     # GENERATE CONFIG.INI FOR THIS TILE
     # ========================================================================
 
@@ -909,21 +988,11 @@ for tile_idx, tile_id in enumerate(tiles_to_process):
         "solver = " + generalOptions.solver.item() + "\n"
     )
 
-    # Add parallelization parameters to General Options section
-    # Enable parallelization if either Julia threading OR batch processing is enabled
-    if julia_workers_per_tile > 1 or parallel_batch_size > 1:
-        config_file.write(
-            "parallelize = true" + "\n"
-            f"parallel_batch_size = {parallel_batch_size}" + "\n"
-        )
-        ps.environment.update_run_log(
-            f"Omniscape config: parallelize=true, parallel_batch_size={parallel_batch_size}"
-        )
-    else:
-        config_file.write(
-            "parallelize = false" + "\n"
-        )
-        ps.environment.update_run_log("Omniscape config: parallelize=false (single-threaded)")
+    # Threading lines for General Options. Kept to these lines alone so a retry
+    # with fewer threads can rewrite them without regenerating the whole file.
+    config_file.write(parallel_config_lines(tile_threads, parallel_batch_size))
+    ps.environment.update_run_log(
+        "Omniscape config: " + parallel_config_lines(tile_threads, parallel_batch_size).strip().replace("\n", ", "))
 
     config_file.write(
         "\n"
@@ -981,65 +1050,100 @@ for tile_idx, tile_id in enumerate(tiles_to_process):
     runFile = os.path.join(dataPath, "omniscape_Required", "runOmniscape.jl")
 
     # ========================================================================
-    # CONFIGURE JULIA COMMAND
+    # CONFIGURE AND RUN JULIA, WITHIN THE MEMORY LIMIT
     # ========================================================================
 
-    # Build command with Julia thread count
-    # Julia threads handle parallelization, while parallel_batch_size controls block batching
-    if julia_workers_per_tile > 1:
-        if julia_112_or_newer:
-            # Julia 1.12+ starts an extra interactive thread with `-t N`, which
-            # breaks Omniscape.jl's per-thread arrays (issue #165). `-t N,0`
-            # disables the interactive thread and restores 1.11 behaviour.
-            thread_arg = f"{julia_workers_per_tile},0"
-            ps.environment.update_run_log(
-                f"Julia {'.'.join(str(v) for v in julia_version)} detected: disabling the "
-                f"interactive thread (-t {thread_arg}) to work around a known "
-                f"Omniscape.jl parallelism bug on Julia 1.12+ "
-                f"(github.com/Circuitscape/Omniscape.jl/issues/165)"
-            )
-        else:
-            thread_arg = str(julia_workers_per_tile)
-        runOmniscape = [jlExe, "-t", thread_arg, runFile]
+    # Julia threads handle parallelization, while parallel_batch_size controls
+    # block batching. A watchdog follows Julia's real memory use for the whole
+    # run and stops it the moment it goes over this job's limit, before the
+    # machine starts swapping. A run stopped that way is retried with half as
+    # many threads, since each thread carries its own full-size copy of the
+    # output maps; one stopped on a single thread cannot shrink further and fails.
+
+    configPath = os.path.join(dataPath, "omniscape_Required", "config.ini")
+
+    if julia_112_or_newer and tile_threads > 1:
         ps.environment.update_run_log(
-            f"Julia command: julia -t {thread_arg} (threads available to Omniscape)"
+            f"Julia {'.'.join(str(v) for v in julia_version)} detected: disabling the "
+            f"interactive thread (-t {tile_threads},0) to work around a known "
+            f"Omniscape.jl parallelism bug on Julia 1.12+ "
+            f"(github.com/Circuitscape/Omniscape.jl/issues/165)"
         )
-    else:
-        runOmniscape = [jlExe, runFile]
-        ps.environment.update_run_log(f"Julia command: julia (single-threaded)")
 
-    ps.environment.update_run_log(f"Executing: {' '.join(runOmniscape)}")
-    ps.environment.update_run_log(">>> Starting Omniscape.jl <<<")
+    while True:
+        runOmniscape = build_julia_command(
+            jlExe, runFile, tile_threads, julia_version, memoryBudget.job_limit_bytes)
 
-    start_time = time.time()
+        ps.environment.update_run_log(
+            f"Julia threads: {tile_threads}" + (" (single-threaded)" if tile_threads == 1 else ""))
+        ps.environment.update_run_log(f"Executing: {' '.join(runOmniscape)}")
+        ps.environment.update_run_log(">>> Starting Omniscape.jl <<<")
 
-    # Use subprocess.Popen instead of os.system for proper process management
-    # This allows us to kill Julia and all its child processes if the job is cancelled
-    # start_new_session=True on Unix isolates the process in its own session/process group
-    # This prevents os.killpg() from accidentally killing the parent transformer process
-    julia_process = subprocess.Popen(
-        runOmniscape,
-        shell=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        universal_newlines=True,
-        bufsize=1,
-        start_new_session=(os.name != 'nt')
-    )
+        start_time = time.time()
 
-    # Stream output to SyncroSim log in real-time
-    for line in julia_process.stdout:
-        stripped_line = line.rstrip()
-        if stripped_line:  # Only log non-empty lines
-            ps.environment.update_run_log(stripped_line)
+        # Use subprocess.Popen instead of os.system for proper process management
+        # This allows us to kill Julia and all its child processes if the job is cancelled
+        # start_new_session=True on Unix isolates the process in its own session/process group
+        # This prevents os.killpg() from accidentally killing the parent transformer process
+        julia_process = subprocess.Popen(
+            runOmniscape,
+            shell=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            universal_newlines=True,
+            bufsize=1,
+            start_new_session=(os.name != 'nt')
+        )
 
-    # Wait for process to complete and get exit code
-    exit_code = julia_process.wait()
-    julia_process = None  # Clear the global reference after completion
+        with MemoryWatchdog(julia_process.pid, memoryBudget.job_limit_bytes) as watchdog:
+            # Stream output to SyncroSim log in real-time
+            for line in julia_process.stdout:
+                stripped_line = line.rstrip()
+                if stripped_line:  # Only log non-empty lines
+                    ps.environment.update_run_log(stripped_line)
 
-    elapsed_time = time.time() - start_time
+            # Wait for process to complete and get exit code
+            exit_code = julia_process.wait()
+        julia_process = None  # Clear the global reference after completion
 
-    ps.environment.update_run_log(f">>> Completed with exit code: {exit_code} (took {elapsed_time:.1f}s) <<<")
+        elapsed_time = time.time() - start_time
+
+        ps.environment.update_run_log(f">>> Completed with exit code: {exit_code} (took {elapsed_time:.1f}s) <<<")
+        if watchdog.available:
+            ps.environment.update_run_log(
+                f"{tile_label}Peak memory measured: {format_gb(watchdog.peak_bytes)} "
+                f"(estimated {format_gb(threadPlan.estimated_bytes)}, limit {format_gb(memoryBudget.job_limit_bytes)})")
+        else:
+            ps.environment.update_run_log(
+                "WARNING: psutil is not available, so Julia's memory use was not watched.")
+
+        if not watchdog.exceeded:
+            break
+
+        ps.environment.update_run_log(
+            f"{tile_label}MEMORY LIMIT REACHED: Julia went over {format_gb(memoryBudget.job_limit_bytes)} "
+            f"with {tile_threads} thread(s) and was stopped.")
+        if tile_threads == 1:
+            sys.exit(
+                f"Omniscape.jl needed more than this job's memory limit of "
+                f"{format_gb(memoryBudget.job_limit_bytes)} even on a single thread"
+                + (f" (tile {tile_id})" if is_tiling else "") + ". "
+                "Raise 'Maximum Memory (GB)' in Tiling Options if this machine has room, run fewer "
+                "jobs at once, or split the landscape into more, smaller tiles with "
+                "'0 - Prepare Spatial Tiling' (a higher Parallelization Intensity).")
+
+        # The estimate was too low for these inputs: carry that into later tiles.
+        if memorySettings.mode == "Automatic":
+            memoryCalibration = updated_calibration(
+                memoryCalibration, watchdog.peak_bytes,
+                memoryEstimate.shared_bytes + tile_threads * memoryEstimate.per_thread_bytes)
+
+        tile_threads = max(1, tile_threads // 2)
+        ps.environment.update_run_log(f"{tile_label}Retrying with {tile_threads} thread(s).")
+        with open(configPath) as config_in:
+            config_text = config_in.read()
+        with open(configPath, "w") as config_out:
+            config_out.write(rewrite_parallel_config(config_text, tile_threads, parallel_batch_size))
 
     if exit_code != 0:
         failure_message = f"Omniscape.jl failed with exit code {exit_code}."
@@ -1053,6 +1157,16 @@ for tile_idx, tile_id in enumerate(tiles_to_process):
                 f"known parallelism bug on Julia 1.12+. If the problem persists, Julia 1.10 "
                 f"LTS or 1.11 is recommended.")
         sys.exit(failure_message)
+
+    # Feed what this tile really used into the estimate for the tiles after it.
+    if memorySettings.mode == "Automatic" and watchdog.available:
+        predicted = memoryEstimate.shared_bytes + tile_threads * memoryEstimate.per_thread_bytes
+        newCalibration = updated_calibration(memoryCalibration, watchdog.peak_bytes, predicted)
+        if newCalibration > memoryCalibration:
+            ps.environment.update_run_log(
+                f"{tile_label}Measured more than estimated; later tiles will plan with the "
+                f"estimate scaled x{newCalibration:.2f}.")
+            memoryCalibration = newCalibration
 
     # ========================================================================
     # POST-PROCESS TILE OUTPUTS
